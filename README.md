@@ -297,6 +297,9 @@ Needs Docker Compose 2.24 or newer.
 ## Tests
 
 ```sh
+bash tests/smoke.sh        # builds the image and checks the running stack (needs Docker)
 pip install -r requirements.txt
 python3 -m unittest discover -s tests
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to work on the code.

@@ -46,7 +46,19 @@ proxy), `.env.example` and `tests/test_honeypot.py`.
 
 ## Build and test
 
-You need Docker with Compose 2.24 or newer. The image uses Python 3.12.
+You need Docker with Compose 2.24 or newer. The image uses Python 3.12. One command builds the
+image and checks it the way a deployer runs it:
+
+```sh
+bash tests/smoke.sh
+```
+
+It runs the unit tests inside the image, starts the container with the hardening in
+`docker-compose.yml`, checks the bait, and checks the bundled proxy by IP address and by name.
+It works in a temporary copy of your checkout under its own project name, so it never touches
+your `.env`, image or data volume. CI runs the same script on every push and pull request.
+
+For quicker runs while you work, the unit tests alone:
 
 ```sh
 docker compose build
@@ -55,10 +67,10 @@ docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python \
 ```
 
 With Python 3.12 and `pip install -r requirements.txt`, `python3 -m unittest discover -s tests`
-works without Docker too.
+works without Docker too. These tests load the code from your checkout, not from the image, so
+only the smoke test catches a broken image.
 
-The tests load the code from your checkout, not from the image, so they cannot catch a broken
-image. After changing the `Dockerfile`, `docker-compose.yml` or `Caddyfile`, start it and look:
+To try it by hand:
 
 ```sh
 docker compose run --rm honeypot init --domain throwaway.test --hostname portal.throwaway.test > .env
@@ -74,12 +86,10 @@ made-up public domain, Caddy keeps asking Let's Encrypt for a certificate it can
 ## Making a change
 
 1. For anything bigger than a small fix, open an issue first so the approach can be agreed.
-2. Add or update a test for every change in behaviour.
+2. Add or update a test for every change in behaviour: in `tests/test_honeypot.py` for the
+   code, in `tests/smoke.sh` for the image, the compose file or the proxy.
 3. Before opening a pull request, check that:
-    - `docker compose build` succeeds from a fresh clone;
-    - all tests pass inside the image;
-    - the container starts with the hardening in `docker-compose.yml` (read-only, non-root,
-      no capabilities) and serves `/` and `/.env`;
+    - `bash tests/smoke.sh` passes (CI runs it too);
     - the README and `.env.example` describe any new setting or behaviour.
 4. Open the pull request against `main`, saying what changed and how you tested it.
 
@@ -105,8 +115,6 @@ with the **Report a vulnerability** button on the repository's Security tab.
 
 ## Where help is wanted
 
-- **A CI check of the built image.** A GitHub Actions job that builds the image, starts it with
-  the compose hardening, and requests `/` and `/.env`.
 - **IPv6 visitors on Linux.** Unless IPv6 is enabled on the compose network, Docker may show
   every IPv6 visitor as its gateway address, merging them into one. This needs checking on a
   Linux server and, if confirmed, a fix in `docker-compose.yml`.

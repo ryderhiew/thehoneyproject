@@ -1,0 +1,21 @@
+name: Smoke test
+
+# Builds the image and checks the running stack (tests/smoke.sh): unit tests inside the image,
+# the container hardening, the bait, and the bundled proxy.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Smoke test
+        run: bash tests/smoke.sh
