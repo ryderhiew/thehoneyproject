@@ -1,12 +1,16 @@
 """Run with:  python -m unittest discover -s tests"""
 import base64
+import contextlib
 import gzip
+import http.server
+import io
 import json
 import os
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -170,6 +174,96 @@ class HoneypotTest(unittest.TestCase):
         self.assertEqual(self.get("/admin/export.csv")[0], 302)
         status, body, _ = self.get("/backup/patients_export.csv")
         self.assertEqual(len(body.decode().strip().splitlines()), 3001)
+
+    def test_webhook_alerts_carry_no_visitor_markup(self):
+        posts = []
+
+        class Hook(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        hook = http.server.HTTPServer(("127.0.0.1", 0), Hook)
+        threading.Thread(target=hook.serve_forever, daemon=True).start()
+        self.app.cfg.webhook = "http://127.0.0.1:%d/" % hook.server_address[1]
+        self.app.log.alerted.clear()
+        try:
+            self.get("/.env?@everyone<https://evil.example|click>[here](https://evil.example)")
+            self.app.log.alert(("direct", "x"), "Honeypot: <!channel> @here *bold* `code` [a](https://b) ~x~ ok")
+            for _ in range(50):
+                if len(posts) >= 2:
+                    break
+                time.sleep(0.1)
+            by_text = sorted(p["text"] for p in posts)
+            self.assertEqual(by_text[0], "Honeypot: 127.0.0.1 fetched /.env")
+            self.assertEqual(by_text[1], "Honeypot: ??channel? ?here ?bold? ?code? ?a?(https://b) ?x? ok")
+            for p in posts:
+                self.assertEqual(p["allowed_mentions"], {"parse": []})
+                self.assertEqual(p["content"], p["text"])
+        finally:
+            self.app.cfg.webhook = ""
+            self.app.log.alerted.clear()
+            hook.shutdown()
+
+    def test_watermark_ledger_survives_log_rotation(self):
+        d = tempfile.mkdtemp()
+        events = os.path.join(d, "events.jsonl")
+        # A token handed out before the ledger existed (an upgraded deployment).
+        with open(events, "w") as f:
+            f.write(json.dumps({"ts": "2026-01-01T00:00:00Z", "ip": "198.51.100.1", "tag": "dump_start",
+                                "wm": "oldtoken"}) + "\n")
+        log = honeypot.EventLog(types.SimpleNamespace(data_dir=d, log_max_bytes=600, webhook=""))
+        log.open_ledger()
+        with contextlib.redirect_stdout(io.StringIO()):
+            for tag in ("dump_start", "dump_end"):   # the same token twice: one ledger line
+                log.write({"ts": "2026-02-02T00:00:00Z", "ip": "198.51.100.7", "tag": tag, "wm": "newtoken"})
+            for _ in range(40):
+                log.write({"ts": "2026-02-02T00:00:01Z", "ip": "203.0.113.9", "tag": "probe", "path": "/x" * 30})
+        with open(events) as a, open(events + ".1") as b:
+            rotated = a.read() + b.read()
+        self.assertNotIn("oldtoken", rotated)
+        self.assertNotIn("newtoken", rotated)
+        tokens = log.tokens()
+        self.assertEqual(tokens["oldtoken"]["ip"], "198.51.100.1")
+        self.assertEqual(tokens["newtoken"], {"ip": "198.51.100.7", "first_seen": "2026-02-02T00:00:00Z",
+                                              "ua": None, "via": "dump_start"})
+        with open(log.ledger_path) as f:
+            self.assertEqual(len(f.readlines()), 2)
+        # A restart reads the ledger back and does not add the token again.
+        log2 = honeypot.EventLog(types.SimpleNamespace(data_dir=d, log_max_bytes=600, webhook=""))
+        log2.open_ledger()
+        self.assertEqual(log2.issued, {"oldtoken", "newtoken"})
+
+    def test_byte_budget(self):
+        b = honeypot.ByteBudget(rate=1000, shared_rate=1500, burst=2000)
+        self.assertEqual(b.take("a", 2000, now=0), 0)
+        self.assertAlmostEqual(b.take("a", 1000, now=0), 1.0)      # a is empty: 1000 bytes at 1000/s
+        self.assertEqual(b.take("a", 1000, now=1.0), 0)
+        self.assertAlmostEqual(b.take("b", 1000, now=1.0), 1 / 3)  # b is full, but the shared budget is not
+        self.assertEqual(b.take("b", 1000, now=1.5), 0)
+        self.assertEqual(honeypot.ByteBudget(0, 0, 10).take("a", 10 ** 9), 0)  # 0 = unlimited
+
+    def test_api_is_rate_limited(self):
+        key = self.app.gen.api_key()
+        saved = self.app.api_budget
+        self.app.api_budget = honeypot.ByteBudget(1000, 1000, honeypot.API_MAX_PAGE * self.app.row_bytes)
+        try:
+            status, body, _ = self.get("/api/v1/patients?per_page=1000", {"X-Api-Key": key})
+            self.assertEqual((status, len(json.loads(body)["data"])), (200, 1000))
+            # The page actually sent fits the estimate it was charged against.
+            self.assertLessEqual(len(body), 1000 * self.app.row_bytes + 200)
+            status, body, headers = self.get("/api/v1/patients?per_page=1000", {"X-Api-Key": key})
+            self.assertEqual(status, 429)
+            self.assertEqual(json.loads(body)["error"], "rate_limited")
+            self.assertGreaterEqual(int(headers["Retry-After"]), 1)
+            limited = [e for e in self.events() if e["tag"] == "api_rate_limited"]
+            self.assertTrue(limited and limited[-1]["used_bait_key"])
+        finally:
+            self.app.api_budget = saved
 
 
 if __name__ == "__main__":

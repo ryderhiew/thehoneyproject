@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import html
 import json
+import math
 import os
 import re
 import secrets
@@ -96,6 +97,10 @@ T0 = 1514764800           # 2018-01-01, first fake signup
 T1 = 1795000000           # late 2026, last fake signup
 WEAK_LOGINS = {("admin", "admin"), ("admin", "admin123"), ("admin", "password"), ("admin", "123456"),
                ("root", "root"), ("test", "test")}
+API_MAX_PAGE = 1000       # most rows one API request may ask for
+# Alert text is filtered to these characters. Alerts can carry what a visitor sent, and chat
+# apps read @ < > [ ] * ` | ~ as mentions, links or formatting.
+ALERT_UNSAFE = re.compile(r"[^A-Za-z0-9 .,:'()/_-]")
 
 
 def env(name, default=""):
@@ -415,8 +420,30 @@ class EventLog:
         self.cfg = cfg
         os.makedirs(cfg.data_dir, exist_ok=True)
         self.path = os.path.join(cfg.data_dir, "events.jsonl")
+        # One line per tracing token handed out. Never rotated, so `verify` can still name
+        # the visitor after the event log has rotated their download away.
+        self.ledger_path = os.path.join(cfg.data_dir, "watermarks.jsonl")
+        self.issued = None        # tokens already in the ledger; set by open_ledger()
         self.lock = threading.Lock()
         self.alerted = {}
+
+    def open_ledger(self):
+        """Load the ledger for writing. On first run it is filled from the event logs,
+        so tokens handed out before the ledger existed are kept."""
+        if os.path.exists(self.ledger_path):
+            self.issued = set(self._read_ledger())
+            return
+        found = self._scan_events()
+        tmp = self.ledger_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for wm, info in found.items():
+                f.write(self._ledger_line(wm, info))
+        os.replace(tmp, self.ledger_path)
+        self.issued = set(found)
+
+    @staticmethod
+    def _ledger_line(wm, info):
+        return json.dumps(dict(wm=wm, **info), separators=(",", ":"), ensure_ascii=True) + "\n"
 
     def write(self, event):
         line = json.dumps(event, separators=(",", ":"), ensure_ascii=True) + "\n"
@@ -428,13 +455,25 @@ class EventLog:
                     f.write(line)
             except OSError as e:
                 sys.stderr.write("log write failed: %r\n" % (e,))
+            wm = event.get("wm")
+            if wm and self.issued is not None and wm not in self.issued:
+                info = {"ip": event.get("ip"), "first_seen": event.get("ts"), "ua": event.get("ua"),
+                        "via": event.get("tag")}
+                try:
+                    with open(self.ledger_path, "a", encoding="utf-8") as f:
+                        f.write(self._ledger_line(wm, info))
+                    self.issued.add(wm)
+                except OSError as e:
+                    sys.stderr.write("watermark ledger write failed: %r\n" % (e,))
         sys.stdout.write(line)
         sys.stdout.flush()
 
     def alert(self, key, text):
-        """Post to the webhook, at most once an hour per (event, visitor)."""
+        """Post to the webhook, at most once an hour per (event, visitor). The text is
+        filtered (ALERT_UNSAFE) because it can carry what a visitor sent."""
         if not self.cfg.webhook:
             return
+        text = ALERT_UNSAFE.sub("?", text)[:300]
         now = time.time()
         with self.lock:
             if now - self.alerted.get(key, 0) < 3600:
@@ -446,7 +485,8 @@ class EventLog:
 
     def _post(self, text):
         try:
-            body = json.dumps({"text": text, "content": text}).encode()
+            # allowed_mentions: Discord pings no one; other services ignore the field.
+            body = json.dumps({"text": text, "content": text, "allowed_mentions": {"parse": []}}).encode()
             req = urllib.request.Request(self.cfg.webhook, data=body,
                                          headers={"Content-Type": "application/json",
                                                   "User-Agent": "thehoneyproject"})
@@ -455,7 +495,29 @@ class EventLog:
             sys.stderr.write("webhook failed: %r\n" % (e,))
 
     def tokens(self):
-        """Watermark tokens handed out so far, with who got them."""
+        """Watermark tokens handed out so far, with who got them: the ledger, plus any
+        token still only in the event logs."""
+        found = self._read_ledger()
+        for wm, info in self._scan_events().items():
+            found.setdefault(wm, info)
+        return found
+
+    def _read_ledger(self):
+        found = {}
+        if not os.path.exists(self.ledger_path):
+            return found
+        with open(self.ledger_path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                wm = ev.pop("wm", None)
+                if wm:
+                    found.setdefault(wm, ev)
+        return found
+
+    def _scan_events(self):
         found = {}
         for path in (self.path + ".1", self.path):
             if not os.path.exists(path):
@@ -474,6 +536,41 @@ class EventLog:
         return found
 
 
+class ByteBudget:
+    """Token buckets counted in bytes: one per visitor, and one shared by everyone so that
+    many addresses together cannot exceed it. A rate of 0 means unlimited."""
+
+    def __init__(self, rate, shared_rate, burst):
+        self.rate, self.shared_rate = rate, shared_rate
+        self.cap, self.shared_cap = max(rate, burst), max(shared_rate, burst)
+        self.lock = threading.Lock()
+        self.visitors = {}                      # ip -> (bytes available, when)
+        self.everyone = (self.shared_cap, 0.0)
+
+    @staticmethod
+    def _level(state, rate, cap, now):
+        level, when = state
+        return min(cap, level + (now - when) * rate)
+
+    def take(self, ip, cost, now=None):
+        """Spend `cost` bytes for `ip`: 0 if allowed, else the seconds to wait."""
+        if self.rate <= 0:
+            return 0
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            mine = self._level(self.visitors.get(ip, (self.cap, now)), self.rate, self.cap, now)
+            everyone = self._level(self.everyone, self.shared_rate, self.shared_cap, now)
+            if mine < cost or everyone < cost:
+                return max((cost - mine) / self.rate, (cost - everyone) / self.shared_rate)
+            if ip not in self.visitors and len(self.visitors) >= 10000:
+                # A full bucket is the same as no bucket, so dropping full ones forgets nothing.
+                self.visitors = {k: v for k, v in self.visitors.items()
+                                 if self._level(v, self.rate, self.cap, now) < self.cap}
+            self.visitors[ip] = (mine - cost, now)
+            self.everyone = (everyone - cost, now)
+            return 0
+
+
 class App:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -481,10 +578,17 @@ class App:
         self.theme = Theme(self.gen, cfg)
         self.contact_domain = cfg.canary_domain or self.gen.domains[0]
         self.log = EventLog(cfg)
+        self.log.open_ledger()
         self.dump_sem = threading.BoundedSemaphore(cfg.max_dumps)
         self.dumping = set()
         self.lock = threading.Lock()
         self.slug = re.sub(r"[^a-z0-9]+", "", cfg.brand.lower()) or "portal"
+        # The API is held to the dumps' limits: HONEY_DUMP_KBPS per visitor, and
+        # HONEY_DUMP_KBPS x HONEY_MAX_DUMPS for all visitors together. Requests are charged
+        # before any row is generated, at a per-row size measured here.
+        self.row_bytes = max(len(json.dumps(self.gen.record(i))) for i in range(min(50, self.gen.n))) + 2
+        rate = cfg.dump_kbps * 1024
+        self.api_budget = ByteBudget(rate, rate * max(1, cfg.max_dumps), API_MAX_PAGE * self.row_bytes)
 
 
 def nginx_page(code, reason):
@@ -810,7 +914,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/static/js/app.js":
             return self.app_js()
         if re.fullmatch(r"/\.env(\.(bak|backup|old|prod|production|save))?", low):
-            return self.dotenv()
+            return self.dotenv(low)
         if low in ("/.git/config", "/.git/head"):
             return self.dotgit(low)
         if low in ("/config/secrets.json", "/secrets.json") and gen.encrypted:
@@ -857,7 +961,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, js, "application/javascript")
         return "bait_js", {}
 
-    def dotenv(self):
+    def dotenv(self, low):
         app = self.server.app
         gen = app.gen
         key_id, key_secret = gen.aws_keys()
@@ -875,7 +979,8 @@ class Handler(BaseHTTPRequestHandler):
                    gen.db_password(), gen.admin_password(), gen.api_key(), gen.alias_domain, key_id, key_secret,
                    app.slug))
         self.send(200, text, "text/plain")
-        app.log.alert(("bait_env", self.ip), "Honeypot: %s fetched %s" % (self.ip, self.path[:100]))
+        # `low` is the matched path, never the raw request line with its query string.
+        app.log.alert(("bait_env", self.ip), "Honeypot: %s fetched %s" % (self.ip, low))
         return "bait_env", {}
 
     def dotgit(self, low):
@@ -888,7 +993,7 @@ class Handler(BaseHTTPRequestHandler):
                            "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
                            "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"
                       % (app.gen.token("gittoken", 40), app.slug), "text/plain")
-        app.log.alert(("bait_git", self.ip), "Honeypot: %s fetched %s" % (self.ip, self.path[:100]))
+        app.log.alert(("bait_git", self.ip), "Honeypot: %s fetched %s" % (self.ip, low))
         return "bait_git", {}
 
     def backup_index(self):
@@ -971,20 +1076,30 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(key.encode("utf-8", "replace"), gen.api_key().encode()):
             self.json(403, {"error": "invalid_api_key"})
             return "api_bad_key", {"presented_key": key[:200]}
-        wm = self.wm()
         app.log.alert(("bait_key", self.ip), "Honeypot: %s is using the planted API key" % self.ip)
         m = re.fullmatch(r"/api/v1/\w+/(\d+)", low)
         if m:
             i = int(m.group(1)) - 1
-            if not 0 <= i < gen.n:
-                self.json(404, {"error": "not_found"})
+            rows = range(i, i + 1) if 0 <= i < gen.n else range(0)
+        else:
+            page = clamp_int((query.get("page") or ["1"])[0], 1, 10 ** 9)
+            per = clamp_int((query.get("per_page") or ["100"])[0], 1, API_MAX_PAGE)
+            start = (page - 1) * per
+            rows = range(start, min(start + per, gen.n))
+        wait = app.api_budget.take(self.ip, max(1, len(rows)) * app.row_bytes)
+        if wait:
+            secs = math.ceil(wait)
+            self.send(429, json.dumps({"error": "rate_limited", "retry_after": secs}), "application/json",
+                      {"Retry-After": str(secs)})
+            return "api_rate_limited", {"used_bait_key": True, "retry_after": secs}
+        wm = self.wm()
+        if m:
+            if rows:
+                self.json(200, gen.record(rows[0], wm))
             else:
-                self.json(200, gen.record(i, wm))
+                self.json(404, {"error": "not_found"})
             return "api_user", {"wm": wm, "used_bait_key": True}
-        page = clamp_int((query.get("page") or ["1"])[0], 1, 10 ** 9)
-        per = clamp_int((query.get("per_page") or ["100"])[0], 1, 1000)
-        start = (page - 1) * per
-        data = [gen.record(i, wm) for i in range(start, min(start + per, gen.n))]
+        data = [gen.record(i, wm) for i in rows]
         self.json(200, {"total": gen.n, "page": page, "per_page": per, "data": data})
         return "api_users", {"wm": wm, "used_bait_key": True, "rows": len(data)}
 

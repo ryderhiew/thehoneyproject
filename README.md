@@ -119,7 +119,7 @@ anywhere public.
 | Exposed repo | `/.git/config`, `/.git/HEAD` | a deploy token for a host that does not exist |
 | Open directory | `/backup/` | `patients_full_<date>.sql.gz`, `patients_export.csv` |
 | Admin panel | `/admin/login` | accepts the `.env` credentials or `admin/admin`-style guesses; dashboard with masked emails and "Export all" |
-| JSON API | `/api/v1/patients?page=&per_page=` | works only with the planted key |
+| JSON API | `/api/v1/patients?page=&per_page=` | works only with the planted key; speed-limited like the downloads |
 | **Key file** | `/config/secrets.json` | key `k1` for the alias column, and the wrapped key `k2` for the "personal email" column |
 
 Each step rewards the last, which is what makes it feel like a real find. Using a planted
@@ -223,6 +223,7 @@ any log shipper see it): time, address, method, path, all headers, request body,
 | `bait_env`, `bait_git`, `bait_js`, `bait_index`, `bait_secrets` | read a planted file |
 | `admin_login_fail` / `admin_login_ok` | with the username and password tried |
 | `api_bad_key`, `api_users`, `api_user` | API use; `used_bait_key: true` when the planted key was used |
+| `api_rate_limited` | the planted key was used faster than the speed limit allows (answered with 429) |
 | `dump_start` / `dump_end` | a download, with bytes sent, duration, whether it completed, and its tracing token |
 
 ## Tracing a leak back
@@ -237,6 +238,11 @@ docker compose exec honeypot python /app/honeypot.py verify 'v1:86WM/S9JdExZ...'
 
 It answers whether the address (plain or still encrypted) is one of yours, and for a tracing
 row, which visitor downloaded it and when.
+
+Every token handed out is also written to `/data/watermarks.jsonl`, one short line per visitor
+per day that received data. Unlike the event log, that file is never rotated, so `verify` can
+still name the visitor long after their download has left the log. Back it up together with
+`HONEY_SECRET`.
 
 ## Settings and other setups
 
@@ -261,7 +267,7 @@ Needs Docker Compose 2.24 or newer.
   leaked list pairing common names with illnesses could be read as being about real people.
   Password hashes are random bytes shaped like bcrypt; there is no password behind them.
 - No hack-back: no zip bombs, no exploits against visitors. Downloads are only rate limited.
-- Limits on connections, concurrent downloads, request size and log size. The container runs
+- Limits on connections, concurrent downloads, API speed, request size and log size. The container runs
   as a non-root user with a read-only filesystem and no capabilities.
 
 ## Before you deploy
@@ -272,8 +278,8 @@ Needs Docker Compose 2.24 or newer.
 - A "hospital breach" alarms people more than most. If the fake dump is noticed, expect
   questions from journalists or regulators, and be ready to show that it is a decoy
   (`verify` and your `HONEY_SECRET` prove it).
-- Downloads use bandwidth. `HONEY_DUMP_KBPS` and `HONEY_MAX_DUMPS` cap it; check your
-  provider's egress pricing.
+- Downloads and the API use bandwidth. `HONEY_DUMP_KBPS` and `HONEY_MAX_DUMPS` cap both
+  (the API gets its own allowance of the same size); check your provider's egress pricing.
 - The log contains addresses and whatever visitors type. Treat it as security log data
   under your local privacy rules.
 - Tell your own team and your hosting or security provider it exists, so the "breach" is
