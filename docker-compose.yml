@@ -1,0 +1,38 @@
+# 1.  docker compose build
+# 2.  docker compose run --rm honeypot init --domain YOUR-THROWAWAY-DOMAIN --hostname portal.YOUR-THROWAWAY-DOMAIN > .env
+# 3.  docker compose --profile https up -d
+services:
+  honeypot:
+    build: .
+    image: thehoneyproject:latest
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:8080:8080"   # local only; the proxy below (or your own) faces the internet
+    volumes:
+      - honeydata:/data         # event log lives here
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 300
+    logging:
+      options: { max-size: "20m", max-file: "5" }
+
+  # Optional HTTPS front door. Skip the profile if you already run a proxy or Cloudflare.
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      HONEY_HOSTNAME: ${HONEY_HOSTNAME:-localhost}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+
+volumes:
+  honeydata:
+  caddydata:

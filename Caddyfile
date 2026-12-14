@@ -1,0 +1,6 @@
+# Bundled HTTPS proxy (docker compose --profile https up -d).
+# Gets a certificate for HONEY_HOSTNAME automatically; ports 80 and 443 must be reachable.
+{$HONEY_HOSTNAME} {
+	reverse_proxy honeypot:8080
+	header -Via
+}
