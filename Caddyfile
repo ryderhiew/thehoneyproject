@@ -1,6 +1,41 @@
 # Bundled HTTPS proxy (docker compose --profile https up -d).
 # Gets a certificate for HONEY_HOSTNAME automatically; ports 80 and 443 must be reachable.
-{$HONEY_HOSTNAME} {
+# Every request reaches the decoy, whatever name or address it was sent to, so scanners
+# that probe servers by IP address are logged too.
+{
+	# Clients that come by IP address send no TLS server name, or a name we do not have:
+	# show them the decoy's certificate, as an nginx default server would.
+	default_sni {$HONEY_HOSTNAME}
+	fallback_sni {$HONEY_HOSTNAME}
+	# Port 80 is answered by the decoy (below) instead of Caddy's HTTPS redirect, which
+	# would say "Server: Caddy". Certificate checks on port 80 are still answered first.
+	auto_https disable_redirects
+}
+
+(decoy) {
 	reverse_proxy honeypot:8080
 	header -Via
+	# While the decoy is down or restarting, answer as nginx would, not as Caddy.
+	handle_errors {
+		header Server "{$HONEY_SERVER_HEADER:nginx/1.18.0 (Ubuntu)}"
+		header Content-Type text/html
+		respond "<html>
+<head><title>{err.status_code} {err.status_text}</title></head>
+<body>
+<center><h1>{err.status_code} {err.status_text}</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+" {err.status_code}
+	}
+}
+
+# The decoy's hostname: Caddy obtains and renews its certificate.
+{$HONEY_HOSTNAME} {
+	import decoy
+}
+
+# Everything else: requests by IP address or any other name, over HTTPS and plain HTTP.
+:443, :80 {
+	import decoy
 }

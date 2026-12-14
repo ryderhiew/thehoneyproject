@@ -73,7 +73,9 @@ No assistant? Those six steps are the whole installation; run them by hand.
 > `/backup/` and `/config/`; `/.env` returns a config file containing `API_KEY`;
 > `/config/secrets.json` returns JSON with an AES key; `/backup/` lists a `.sql.gz` file;
 > the first 2 KB of that file starts with the gzip magic bytes (do not download the whole
-> file). Then run `docker compose exec honeypot python /app/honeypot.py stats` in
+> file). Also fetch `/robots.txt` from `http://SERVER-IP/` and `https://SERVER-IP/` (use
+> `curl -k`: the certificate names the hostname, not the IP) and confirm both return the same
+> file. Then run `docker compose exec honeypot python /app/honeypot.py stats` in
 > `/opt/honeypot` and confirm those requests appear in the log.
 
 ### Step 5. Get told when someone bites (optional)
@@ -104,8 +106,11 @@ Mail arriving for an address you never created means someone is using the stolen
 That last sentence matters. Visitors control the paths, headers and bodies that end up in
 the log, and some will write text aimed at AI tools reading it.
 
-Scanners usually find a new site within hours. To be found sooner, mention the hostname
-anywhere public.
+The bundled proxy hands every request to the decoy, whether it names the hostname, the bare IP
+address or anything else, over HTTPS or plain HTTP (port 80 serves the decoy instead of
+redirecting). Internet-wide scanners probe every IP address, so they are logged from the first
+day. The hostname itself is usually found within hours, through public certificate logs. To be
+found sooner, mention the hostname anywhere public.
 
 ---
 
@@ -251,7 +256,9 @@ See `.env.example` for every setting.
 - **Already have a proxy or Cloudflare?** Leave out `--profile https`, forward your subdomain
   to port 8080, and set `HONEY_CLIENT_IP_HEADER` to the header your proxy sets
   (`CF-Connecting-IP`, `X-Real-IP`). Port 8080 is bound to localhost by default; change the
-  `ports:` line in `docker-compose.yml` if your proxy is on another machine.
+  `ports:` line in `docker-compose.yml` if your proxy is on another machine. To also log
+  scanners that come by IP address rather than by name, make the decoy your proxy's default
+  server, as the bundled Caddy does.
 - **Port 8080 exposed directly?** Leave `HONEY_CLIENT_IP_HEADER` empty, or visitors can
   forge their address.
 - **Without Docker:** `pip install -r requirements.txt`, then

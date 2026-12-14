@@ -28,6 +28,7 @@ services:
     restart: unless-stopped
     environment:
       HONEY_HOSTNAME: ${HONEY_HOSTNAME:-localhost}
+      HONEY_SERVER_HEADER: ${HONEY_SERVER_HEADER:-nginx/1.18.0 (Ubuntu)}
     ports: ["80:80", "443:443"]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
