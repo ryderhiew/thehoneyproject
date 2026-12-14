@@ -129,20 +129,25 @@ class HoneypotTest(unittest.TestCase):
         self.assertIn("bait_secrets", [e["tag"] for e in self.events()])
         keys = planted["field_encryption"]["keys"]
         aes = AESGCM(base64.b64decode(keys["k1"]["value"]))
-        marked = [line for line in sql.splitlines() if "'" + token.upper() + "'" in line]
-        self.assertGreaterEqual(len(marked), 1)
-        enc = marked[0].split("'")[1]
-        raw = base64.b64decode(enc[3:])
-        email = aes.decrypt(raw[:12], raw[12:], None).decode()
-        self.assertIn("." + token + "@", email)
-        for value in (email, enc):
-            result = self.app.gen.verify(value, self.app.log.tokens())
-            self.assertEqual(result["match"], "watermark")
+        # Every address in the download is marked for this visitor: decrypt any row, and
+        # `verify` names who downloaded it, from the plain address or the encrypted value.
+        rows = [line for line in sql.splitlines() if line.lstrip("INSERT INTO `patients` VALUES ").startswith("(")]
+        self.assertEqual(len(rows), 3000)
+        tokens = self.app.log.tokens()
+        for line in (rows[0], rows[1234], rows[-1]):
+            enc = line.split("'")[1]
+            raw = base64.b64decode(enc[3:])
+            email = aes.decrypt(raw[:12], raw[12:], None).decode()
+            self.assertRegex(email, r"^[a-z._]+\d+@")
+            for value in (email, enc):
+                result = self.app.gen.verify(value, tokens)
+                self.assertEqual(result["match"], "watermark")
+                self.assertEqual([v["token"] for v in result["visitors"]], [token])
+                self.assertEqual(result["visitors"][0]["served"]["ip"], "127.0.0.1")
         # Last layer: unwrap k2 with k1, decrypt the "personal email", and find out it is a honeypot.
         self.assertEqual(keys["k2"]["wrapped_with"], "k1")
         raw = base64.b64decode(keys["k2"]["value"][3:])
         aes2 = AESGCM(aes.decrypt(raw[:12], raw[12:], None))
-        rows = [line for line in sql.splitlines() if line.lstrip("INSERT INTO `patients` VALUES ").startswith("(")]
         seen = set()
         for line in rows[:200]:
             raw = base64.b64decode(line.split("'")[5][3:])
@@ -151,7 +156,44 @@ class HoneypotTest(unittest.TestCase):
             self.assertTrue(contact.endswith("@" + self.app.gen.alias_domain))
             seen.add(contact)
         self.assertEqual(len(seen), 200)
-        self.assertEqual(result["served"]["ip"], "127.0.0.1")
+
+    def test_comparing_copies_leaves_nothing_to_remove(self):
+        gen = self.app.gen
+        a, b = gen.watermark("198.51.100.1", "2026-12-14"), gen.watermark("198.51.100.2", "2026-12-14")
+        # Two visitors' copies: every record is the same except its address columns...
+        addr = {gen.columns.index(c) for c in ("email_enc", "email_hash")}
+        for i in range(gen.n):
+            ra, rb = gen.row(i, a), gen.row(i, b)
+            self.assertEqual([v for k, v in enumerate(ra) if k not in addr],
+                             [v for k, v in enumerate(rb) if k not in addr])
+            self.assertTrue(all(ra[k] != rb[k] for k in addr))
+        # ...and no address is shared, so no subset of rows gives the source away.
+        emails_a = [gen.email_for(i, a) for i in range(gen.n)]
+        emails_b = [gen.email_for(i, b) for i in range(gen.n)]
+        self.assertFalse(set(emails_a) & set(emails_b))
+        self.assertEqual(len(set(emails_a)), gen.n)
+        # Every address has the same shape, so none stands out within one copy either.
+        for e in emails_a:
+            self.assertRegex(e, r"^[a-z._]+\d+@[a-z.]+$")
+        # The same visitor gets the same copy again.
+        self.assertEqual(gen.row(77, a), gen.row(77, a))
+        # verify names the visitor for any address of theirs, plain or encrypted.
+        tokens = {a: {"ip": "198.51.100.1"}, b: {"ip": "198.51.100.2"}}
+        for i in (0, 1500, gen.n - 1):
+            for token, emails in ((a, emails_a), (b, emails_b)):
+                for value in (emails[i], gen.record(i, token)["email_enc"]):
+                    result = gen.verify(value, tokens)
+                    self.assertEqual([v["token"] for v in result["visitors"]], [token])
+                    self.assertEqual(result["visitors"][0]["record"]["id"], i + 1)
+
+    def test_verify_still_knows_older_addresses(self):
+        gen = self.app.gen
+        tokens = {"oldtoken": {"ip": "198.51.100.3"}}
+        # The tracing rows of earlier versions: first.last.<token>@domain.
+        result = gen.verify("laura.santos.oldtoken@mailbox.example", tokens)
+        self.assertEqual(result["visitors"][0]["served"]["ip"], "198.51.100.3")
+        # Unmarked addresses (`sample`, or downloads from earlier versions) still prove the record.
+        self.assertEqual(gen.verify(gen.email_for(5), tokens)["record"]["id"], 6)
 
     def test_landing_page_and_generated_look(self):
         status, body, _ = self.get("/")

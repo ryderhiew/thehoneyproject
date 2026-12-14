@@ -208,7 +208,8 @@ credential is computed from that secret, so:
 
 - two deployments never serve the same "patients";
 - nothing is stored: 5 million or 600 million records cost the same disk (none);
-- keep the secret and you can prove, years later, that a leaked record came from your decoy.
+- keep the secret and `/data/watermarks.jsonl`, and you can prove, years later, that a leaked
+  record came from your decoy and who downloaded it.
 
 Set `HONEY_RECORDS` to any size. A full 5M-row dump is roughly 2.7 GB of SQL (roughly 1.5 GB
 gzipped), generated as it streams.
@@ -233,21 +234,27 @@ any log shipper see it): time, address, method, path, all headers, request body,
 
 ## Tracing a leak back
 
-About 1 row in 20,000 of every download carries a token unique to that visitor and day, in
-the (encrypted) email address and in the `invite_code` column. If a dump surfaces somewhere:
+Every visitor gets their own copy of the data, one per day. The names and records are the same
+for everyone, but the digits that end each address come from a key for that visitor and day,
+so no two copies share an address. Every address in a download points back to whoever
+downloaded it, and comparing two copies shows nothing to remove: every row differs, and the
+addresses are what make the list worth stealing. If a dump surfaces, or mail arrives at your
+catch-all:
 
 ```sh
 docker compose exec honeypot python /app/honeypot.py verify some.address1234567@YOUR-DOMAIN
 docker compose exec honeypot python /app/honeypot.py verify 'v1:86WM/S9JdExZ...'
 ```
 
-It answers whether the address (plain or still encrypted) is one of yours, and for a tracing
-row, which visitor downloaded it and when.
+It answers whether the address (plain or still encrypted) is one of yours, and which visitor
+was served it and when. Addresses from earlier versions of the decoy still verify.
 
-Every token handed out is also written to `/data/watermarks.jsonl`, one short line per visitor
-per day that received data. Unlike the event log, that file is never rotated, so `verify` can
-still name the visitor long after their download has left the log. Back it up together with
-`HONEY_SECRET`.
+The trade-off: someone who compares two copies learns that the addresses are personalised, a
+strong hint that the data is a decoy. They cannot use that to clean it.
+
+Every visitor's key is recorded in `/data/watermarks.jsonl`, one short line per visitor per day
+that received data. Unlike the event log, that file is never rotated, and `verify` needs it to
+name a visitor. Back it up together with `HONEY_SECRET`.
 
 ## Settings and other setups
 

@@ -17,6 +17,7 @@ HONEY_EMAIL_MODE=plain runs on the standard library alone.
 import argparse
 import base64
 import collections
+import functools
 import hashlib
 import hmac
 import html
@@ -181,8 +182,9 @@ class Perm:
 
 
 class Generator:
-    """Row i is a pure function of (secret, i): nothing is stored, so "millions
-    of users" costs no disk, and any row can be regenerated later."""
+    """Row i is a pure function of (secret, i), and its address also of the tracing token of
+    the visitor it is served to: nothing is stored, so "millions of users" costs no disk,
+    and any row can be regenerated later."""
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -211,8 +213,6 @@ class Generator:
         self.alias_domain = cfg.canary_domain or self.domains[0]
         self.columns = (["id"] + (["email_enc", "email_hash"] if self.encrypted else ["email"])
                         + (["contact_email_enc"] if self.reveal else []) + REST_COLUMNS)
-        self.wm_every = 20011 if self.n >= 400000 else max(7, self.n // 20)
-        self.wm_off = int.from_bytes(self.derive("wm")[:4], "big") % self.wm_every
 
     def derive(self, label):
         return hmac.new(self.secret, label.encode(), hashlib.sha256).digest()
@@ -221,11 +221,16 @@ class Generator:
         return base64.b32encode(self.derive(label)).decode().lower()[:length]
 
     def watermark(self, ip, day):
-        """One tracing token per visitor per day, planted in a few rows they receive."""
+        """One tracing token per visitor per day. It keys the digits of every address that
+        visitor is served (perm_for), so each copy of the data has its own addresses."""
         return self.token("wm|%s|%s" % (ip, day))
 
-    def is_wm_row(self, i):
-        return i % self.wm_every == self.wm_off
+    @functools.lru_cache(maxsize=4096)
+    def perm_for(self, wm):
+        """The permutation that turns a row number into the digits ending its address. Each
+        tracing token has its own, so two visitors' copies share every record but no address:
+        comparing them shows no rows that could be removed to hide where a copy came from."""
+        return Perm(self.derive("perm|" + wm), self.n) if wm else self.perm
 
     def _digest(self, i):
         return hashlib.blake2b(i.to_bytes(8, "big"), key=self.rowkey, digest_size=64).digest()
@@ -235,15 +240,10 @@ class Generator:
         last = LAST[int.from_bytes(d[2:4], "big") % len(LAST)]
         fl, ll = first.lower(), last.lower()
         dom = self.domains[d[4] % len(self.domains)]
-        if wm and self.is_wm_row(i):
-            email = "%s.%s.%s@%s" % (fl, ll, wm, self.cfg.canary_domain or dom)
-            ref = wm.upper()
-        else:
-            style = d[5] % 5
-            local = (fl + "." + ll, fl + ll, fl[0] + ll, fl + "_" + ll, ll + "." + fl)[style]
-            email = "%s%d@%s" % (local, self.perm.enc(i), dom)
-            ref = base64.b32encode(d[6:11]).decode()
-        return first, last, email, ref
+        style = d[5] % 5
+        local = (fl + "." + ll, fl + ll, fl[0] + ll, fl + "_" + ll, ll + "." + fl)[style]
+        email = "%s%d@%s" % (local, self.perm_for(wm).enc(i), dom)
+        return first, last, email, base64.b32encode(d[6:11]).decode()
 
     def email_for(self, i, wm=None):
         return self._identity(i, self._digest(i), wm)[2]
@@ -252,7 +252,10 @@ class Generator:
     def seal(aes, data, nonce):
         return "v1:" + base64.b64encode(nonce + aes.encrypt(nonce, data, None)).decode()
 
-    def encrypt_email(self, email, nonce):
+    def encrypt_email(self, email):
+        # The nonce follows the address: one address always encrypts the same way, and two
+        # visitors' different addresses for a row never share a nonce under the published key.
+        nonce = hashlib.blake2b(email.encode(), key=self.rowkey, digest_size=12).digest()
         return self.seal(self.aes, email.encode(), nonce)
 
     def reveal_email(self, d):
@@ -270,7 +273,7 @@ class Generator:
         d = self._digest(i)
         first, last, email, ref = self._identity(i, d, wm)
         if self.encrypted:
-            ident = (self.encrypt_email(email, d[40:52]),
+            ident = (self.encrypt_email(email),
                      hmac.new(self.pepper, email.encode(), hashlib.sha256).hexdigest())
             if self.reveal:
                 ident += (self.seal(self.aes2, self.reveal_email(d).encode(), d[40:52]),)
@@ -392,7 +395,8 @@ class Generator:
 
     def verify(self, email, known_tokens=None):
         """Return a description if this address came from this honeypot, else None.
-        Accepts a plain address or an encrypted `v1:...` value straight from a dump."""
+        Accepts a plain address or an encrypted `v1:...` value straight from a dump.
+        `known_tokens` (EventLog.tokens()) is what names the visitor it was served to."""
         email = email.strip()
         if email.startswith("v1:") and self.aes:
             email = self.decrypt_email(email) or ""
@@ -400,21 +404,32 @@ class Generator:
         if "@" not in email:
             return None
         local = email.split("@", 1)[0]
+        tokens = known_tokens or {}
+        # Served before every address was per visitor: first.last.<token>@domain.
         tail = local.rsplit(".", 1)[-1]
-        if known_tokens and tail in known_tokens:
-            return {"match": "watermark", "email": email, "token": tail, "served": known_tokens[tail]}
+        if tail in tokens:
+            return {"match": "watermark", "email": email,
+                    "visitors": [{"token": tail, "served": tokens[tail]}]}
         m = re.search(r"(\d+)$", local)
         if not m or len(m.group(1)) > 12:
             return None
         y = int(m.group(1))
         if y >= self.perm.size:
             return None
+        # Each token turns the digits back into a row; only the right one rebuilds this exact
+        # address. Another token doing so by chance is rare, and is listed rather than hidden.
+        visitors = []
+        for token, served in tokens.items():
+            i = self.perm_for(token).dec(y)
+            if i < self.n and self.email_for(i, token) == email:
+                visitors.append({"token": token, "served": served, "record": self.record(i, token)})
+        if visitors:
+            return {"match": "watermark", "email": email, "visitors": visitors}
+        # Served without a token (`sample`), or before every address was per visitor.
         i = self.perm.dec(y)
-        if i >= self.n:
-            return None
-        if self.email_for(i) != email:
-            return None
-        return {"match": "record", "email": email, "record": self.record(i)}
+        if i < self.n and self.email_for(i) == email:
+            return {"match": "record", "email": email, "record": self.record(i)}
+        return None
 
 
 class EventLog:

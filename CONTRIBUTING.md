@@ -115,9 +115,8 @@ with the **Report a vulnerability** button on the repository's Security tab.
 
 ## Where help is wanted
 
-- **Tracing rows can be found by comparing downloads.** Two dumps taken from different
-  addresses differ only in their tracing rows. This is a design question; open an issue before
-  changing it.
+See the [open issues](https://github.com/ryderhiew/thehoneyproject/issues), or open one with
+an idea that would make the decoy more convincing, safer to run or easier to deploy.
 
 ## License
 
