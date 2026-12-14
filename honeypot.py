@@ -3,8 +3,10 @@
 
 Nothing here is a real vulnerability. Every "leak" (exposed .env, open backup
 folder, weak admin login, API key in JavaScript) is a scripted response, and
-every user record is generated on the fly from a secret. No real data, no real
-software to take over, no dependencies beyond the Python standard library.
+every user record is generated on the fly from a secret. No real data and no real
+software to take over. Needs only the Python standard library plus `cryptography`
+for the encrypted email columns (HONEY_EMAIL_MODE=encrypted, the default);
+HONEY_EMAIL_MODE=plain runs on the standard library alone.
 
     python honeypot.py init --domain D > .env    new secret + brand = a new, unique set of fake users
     python honeypot.py serve          run the decoy

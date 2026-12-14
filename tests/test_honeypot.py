@@ -208,6 +208,7 @@ class HoneypotTest(unittest.TestCase):
             self.app.cfg.webhook = ""
             self.app.log.alerted.clear()
             hook.shutdown()
+            hook.server_close()
 
     def test_watermark_ledger_survives_log_rotation(self):
         d = tempfile.mkdtemp()

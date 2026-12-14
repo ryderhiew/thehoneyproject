@@ -121,8 +121,6 @@ with the **Report a vulnerability** button on the repository's Security tab.
 - **Tracing rows can be found by comparing downloads.** Two dumps taken from different
   addresses differ only in their tracing rows. This is a design question; open an issue before
   changing it.
-- **A small doc fix.** The header of `honeypot.py` says it needs only the Python standard
-  library, but the default mode needs `cryptography`.
 
 ## License
 
