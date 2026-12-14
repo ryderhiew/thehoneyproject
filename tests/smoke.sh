@@ -93,6 +93,10 @@ hardening=$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapD
     || fail "container hardening changed: $hardening"
 ok "runs read-only, non-root, with no capabilities"
 
+[ "$(docker network inspect "${project}_decoy" -f '{{.EnableIPv6}}')" = true ] \
+    || fail "the containers' network has no IPv6, so every IPv6 visitor would be logged as its gateway"
+ok "the containers' network has IPv6"
+
 r=$(get "http://127.0.0.1:$web/")
 [ "$(status_of "$r")" = 200 ] && grep -q '<title>' <<<"$r" || fail "/ did not return the landing page"
 grep -qi '^server: nginx' <<<"$r" || fail "/ does not answer as nginx"

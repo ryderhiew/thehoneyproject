@@ -261,11 +261,23 @@ See `.env.example` for every setting.
   server, as the bundled Caddy does.
 - **Port 8080 exposed directly?** Leave `HONEY_CLIENT_IP_HEADER` empty, or visitors can
   forge their address.
+- **`docker compose up` fails to create the network?** The containers' network has IPv6
+  turned on, so that each IPv6 visitor is logged with their own address. Docker older than 27,
+  or a server with IPv6 removed at boot (`ipv6.disable=1`), cannot create it. Upgrade Docker,
+  or turn IPv6 off with a `docker-compose.override.yml` next to `docker-compose.yml`:
+
+  ```yaml
+  networks:
+    decoy:
+      enable_ipv6: false
+  ```
+
+  The decoy then still works, but logs every IPv6 visitor as one address.
 - **Without Docker:** `pip install -r requirements.txt`, then
   `python3 honeypot.py init --domain YOUR-DOMAIN > .env`, export the variables and run
   `python3 honeypot.py serve`.
 
-Needs Docker Compose 2.24 or newer.
+Needs Docker Engine 27 and Docker Compose 2.24 or newer, as Docker's official packages provide.
 
 ## Safety by design
 

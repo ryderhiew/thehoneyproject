@@ -46,8 +46,8 @@ proxy), `.env.example` and `tests/test_honeypot.py`.
 
 ## Build and test
 
-You need Docker with Compose 2.24 or newer. The image uses Python 3.12. One command builds the
-image and checks it the way a deployer runs it:
+You need Docker Engine 27 or newer with Compose 2.24 or newer. The image uses Python 3.12. One
+command builds the image and checks it the way a deployer runs it:
 
 ```sh
 bash tests/smoke.sh
@@ -115,9 +115,6 @@ with the **Report a vulnerability** button on the repository's Security tab.
 
 ## Where help is wanted
 
-- **IPv6 visitors on Linux.** Unless IPv6 is enabled on the compose network, Docker may show
-  every IPv6 visitor as its gateway address, merging them into one. This needs checking on a
-  Linux server and, if confirmed, a fix in `docker-compose.yml`.
 - **Tracing rows can be found by comparing downloads.** Two dumps taken from different
   addresses differ only in their tracing rows. This is a design question; open an issue before
   changing it.

@@ -13,6 +13,7 @@ services:
       - "127.0.0.1:8080:8080"   # local only; the proxy below (or your own) faces the internet
     volumes:
       - honeydata:/data         # event log lives here
+    networks: [decoy]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -33,6 +34,15 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddydata:/data
+    networks: [decoy]
+
+networks:
+  # Without IPv6 here, Docker relays IPv6 visitors to the containers over IPv4, and every one
+  # of them is logged as the network's gateway: one shared address, dump slot, tracing token
+  # and API allowance. With it, each IPv6 visitor keeps their own address. (A named network,
+  # not "default": switching it on in place makes Compose drop the service names Caddy uses.)
+  decoy:
+    enable_ipv6: true
 
 volumes:
   honeydata:
