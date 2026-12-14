@@ -110,9 +110,6 @@ with the **Report a vulnerability** button on the repository's Security tab.
 - **IPv6 visitors on Linux.** Unless IPv6 is enabled on the compose network, Docker may show
   every IPv6 visitor as its gateway address, merging them into one. This needs checking on a
   Linux server and, if confirmed, a fix in `docker-compose.yml`.
-- **The `alt-svc: h3` header.** Caddy advertises HTTP/3, which the nginx version the decoy
-  claims to be does not support. `header -Alt-Svc`, or turning HTTP/3 off in the `Caddyfile`,
-  should fix it.
 - **Tracing rows can be found by comparing downloads.** Two dumps taken from different
   addresses differ only in their tracing rows. This is a design question; open an issue before
   changing it.

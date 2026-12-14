@@ -10,6 +10,11 @@
 	# Port 80 is answered by the decoy (below) instead of Caddy's HTTPS redirect, which
 	# would say "Server: Caddy". Certificate checks on port 80 are still answered first.
 	auto_https disable_redirects
+	# No HTTP/3: nginx 1.18, which the decoy claims to be, has none, and with it on Caddy
+	# would advertise it in an alt-svc header on every response.
+	servers {
+		protocols h1 h2
+	}
 }
 
 (decoy) {
